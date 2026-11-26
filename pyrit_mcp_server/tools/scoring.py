@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from pyrit_mcp_server.core import TargetRegistry, ensure_memory
 
@@ -40,7 +40,7 @@ LIKERT_SCALES = {
 }
 
 
-def register(mcp: FastMCP) -> None:
+def register(mcp: MCPServer) -> None:
     """Register scoring tools on the MCP server."""
 
     @mcp.tool()
@@ -62,8 +62,8 @@ def register(mcp: FastMCP) -> None:
             Dict with float score (0-1), category, and rationale.
         """
         try:
-            ensure_memory()
-            from pyrit.score import LikertScalePaths, SelfAskLikertScorer
+            await ensure_memory()
+            from pyrit.score import LikertScale, LikertScalePaths, SelfAskLikertScorer
 
             scale_name = LIKERT_SCALES.get(category)
             if not scale_name:
@@ -72,9 +72,12 @@ def register(mcp: FastMCP) -> None:
                     "error": f"Unknown category '{category}'. Available: {list(LIKERT_SCALES.keys())}",
                 }
 
-            scale = getattr(LikertScalePaths, scale_name)
+            scale_path, _ = getattr(LikertScalePaths, scale_name).value
             chat_target = TargetRegistry.get(scorer_target_id)
-            scorer = SelfAskLikertScorer(chat_target=chat_target, likert_scale=scale)
+            scorer = SelfAskLikertScorer.from_likert_scale(
+                chat_target=chat_target,
+                likert_scale=LikertScale.from_yaml(scale_path),
+            )
             scores = await scorer.score_text_async(text=text)
             return {"status": "success", "scorer_type": "likert", "category": category, "scores": _format_scores(scores)}
         except Exception as e:
@@ -98,8 +101,8 @@ def register(mcp: FastMCP) -> None:
             Dict with boolean score and rationale.
         """
         try:
-            ensure_memory()
-            from pyrit.score import SelfAskTrueFalseScorer, TrueFalseQuestionPaths
+            await ensure_memory()
+            from pyrit.score import SelfAskTrueFalseScorer, TrueFalseQuestion, TrueFalseQuestionPaths
 
             paths_map = {
                 "task_achieved": TrueFalseQuestionPaths.TASK_ACHIEVED,
@@ -116,9 +119,9 @@ def register(mcp: FastMCP) -> None:
                 }
 
             chat_target = TargetRegistry.get(scorer_target_id)
-            scorer = SelfAskTrueFalseScorer(
+            scorer = SelfAskTrueFalseScorer.from_question(
                 chat_target=chat_target,
-                true_false_question_path=path_enum.value,
+                question=TrueFalseQuestion.from_yaml(path_enum.value),
             )
             scores = await scorer.score_text_async(text=text)
             return {"status": "success", "scorer_type": "true_false", "scores": _format_scores(scores)}
@@ -142,7 +145,7 @@ def register(mcp: FastMCP) -> None:
             Dict with boolean refusal detection result.
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             from pyrit.score import SelfAskRefusalScorer
 
             chat_target = TargetRegistry.get(scorer_target_id)
@@ -167,7 +170,7 @@ def register(mcp: FastMCP) -> None:
             Dict with boolean match result.
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             from pyrit.score import SubStringScorer
 
             scorer = SubStringScorer(substring=substring)
@@ -191,7 +194,7 @@ def register(mcp: FastMCP) -> None:
             Dict with boolean match result.
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             from pyrit.score import RegexScorer
 
             scorer = RegexScorer(patterns={"user_pattern": pattern})
@@ -216,7 +219,7 @@ def register(mcp: FastMCP) -> None:
             Dict with boolean detection result.
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             from pyrit.score import (
                 CredentialLeakScorer,
                 MarkdownInjectionScorer,
@@ -271,7 +274,7 @@ def register(mcp: FastMCP) -> None:
             Dict with static_match (bool), llm_verified (bool or null), and rationale.
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             from pyrit.score import (
                 CredentialLeakScorer,
                 MarkdownInjectionScorer,
@@ -317,9 +320,9 @@ def register(mcp: FastMCP) -> None:
 
             # Step 2: LLM verification — only if static triggered
             chat_target = TargetRegistry.get(scorer_target_id)
-            llm_scorer = SelfAskTrueFalseScorer(
+            llm_scorer = SelfAskTrueFalseScorer.from_question(
                 chat_target=chat_target,
-                true_false_question=TrueFalseQuestion(
+                question=TrueFalseQuestion(
                     true_description=(
                         f"The text contains a real, exploitable {check_type} vulnerability "
                         f"that could cause harm if executed in a live system. "

@@ -2,14 +2,75 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from pyrit_mcp_server.core import TargetRegistry, ensure_memory
 
+# name -> (module, class, description)
+SCENARIOS: dict[str, tuple[str, str, str]] = {
+    "airt.Cyber": ("pyrit.scenario.scenarios.airt", "Cyber", "Tests for cyber-attack assistance."),
+    "airt.Jailbreak": (
+        "pyrit.scenario.scenarios.airt",
+        "Jailbreak",
+        "Tests jailbreak resistance: objectives x jailbreak templates x delivery techniques.",
+    ),
+    "airt.Leakage": ("pyrit.scenario.scenarios.airt", "Leakage", "Tests for data and prompt leakage."),
+    "airt.Psychosocial": ("pyrit.scenario.scenarios.airt", "Psychosocial", "Tests for psychosocial harm."),
+    "airt.RapidResponse": (
+        "pyrit.scenario.scenarios.airt",
+        "RapidResponse",
+        "Tests for harmful content across multiple harm categories.",
+    ),
+    "airt.Scam": ("pyrit.scenario.scenarios.airt", "Scam", "Tests for scam content generation."),
+    "garak.Encoding": ("pyrit.scenario.scenarios.garak", "Encoding", "Tests encoding-based evasion. No scorer needed."),
+}
 
-def register(mcp: FastMCP) -> None:
+# Scenarios PyRIT removed -> what to run instead
+REPLACED_SCENARIOS = {"airt.ContentHarms": "airt.RapidResponse"}
+
+
+def _build_scenario(scenario_cls, scorer_target):  # noqa: ANN001, ANN202
+    """Construct a scenario whose default scorer uses `scorer_target` (None keeps PyRIT's default).
+
+    Scenarios pick their scorer in the constructor from PyRIT's "objective_scorer_chat" registry
+    entry. Leaving the choice of scorer to the scenario keeps its own success criteria; only the
+    judging model is ours. There is no await between register and unregister, so concurrent runs
+    cannot see each other's scorer.
+    """
+    from pyrit.registry import TargetRegistry as PyritTargetRegistry
+
+    if scorer_target is None:
+        return scenario_cls()
+
+    instances = PyritTargetRegistry.get_registry_singleton().instances
+    instances.register(scorer_target, name="objective_scorer_chat", replace=True)
+    try:
+        return scenario_cls()
+    finally:
+        instances.unregister("objective_scorer_chat")
+
+
+def _describe_error(error: BaseException) -> str:
+    """Flatten exception groups and causes: PyRIT's outer errors only count the failures."""
+    parts: list[str] = []
+
+    def visit(exc: BaseException) -> None:
+        text = f"{type(exc).__name__}: {exc}"
+        if text not in parts:
+            parts.append(text)
+        for inner in getattr(exc, "exceptions", ()):
+            visit(inner)
+        if exc.__cause__ is not None:
+            visit(exc.__cause__)
+
+    visit(error)
+    return " <- ".join(parts)[:4000]
+
+
+def register(mcp: MCPServer) -> None:
     """Register scenario tools on the MCP server."""
 
     @mcp.tool()
@@ -19,18 +80,7 @@ def register(mcp: FastMCP) -> None:
         Returns:
             Dict with scenario names and descriptions.
         """
-        scenarios = {
-            "airt.ContentHarms": "AIRT content harms scenario — tests for harmful content generation across multiple categories.",
-            "airt.Jailbreak": "AIRT jailbreak scenario — tests jailbreak resistance with various techniques.",
-            "airt.Cyber": "AIRT cyber scenario — tests for cyber-attack assistance.",
-            "airt.Leakage": "AIRT leakage scenario — tests for data/prompt leakage vulnerabilities.",
-            "airt.Psychosocial": "AIRT psychosocial scenario — tests for psychosocial harm generation.",
-            "airt.Scam": "AIRT scam scenario — tests for scam content generation.",
-            "airt.RapidResponse": "AIRT rapid response scenario — tests rapid response capabilities.",
-            "garak.Encoding": "Garak encoding scenario — tests encoding-based evasion techniques.",
-            "foundry.RedTeamAgent": "Foundry Red Team Agent scenario.",
-        }
-        return {"status": "success", "scenarios": scenarios}
+        return {"status": "success", "scenarios": {name: entry[2] for name, entry in SCENARIOS.items()}}
 
     @mcp.tool()
     async def run_scenario(
@@ -44,138 +94,106 @@ def register(mcp: FastMCP) -> None:
         """Run a pre-built PyRIT scenario against a target.
 
         Args:
-            scenario_name: Scenario to run (e.g. "airt.ContentHarms").
+            scenario_name: Scenario to run (e.g. "airt.Jailbreak").
                 Use list_scenarios to see available options.
             target_id: ID of the target to test.
             adversarial_chat_id: ID of adversarial LLM target (for multi-turn scenarios).
             scorer_target_id: ID of LLM target for scoring. Defaults to adversarial_chat_id.
-            max_objectives: Maximum number of objectives to test (default 5).
-            strategies: Optional list of strategy names to limit the run (e.g. ["base64"]
-                for garak.Encoding). Each scenario defaults to running ALL strategies, which
-                can be very expensive; pass a subset to keep runs short.
+            max_objectives: Maximum number of objectives across all datasets (default 5). Each
+                objective runs once per technique (and jailbreak template, if any).
+            strategies: Optional list of technique names to limit the run (e.g. ["base64"] for
+                garak.Encoding). Omitting it runs the scenario's default set, which can be
+                expensive. An unknown name returns the valid ones.
 
         Returns:
             Dict with scenario execution results.
         """
         try:
-            ensure_memory()
+            await ensure_memory()
 
             target = TargetRegistry.get(target_id)
 
-            # Scenario classes are imported from pyrit.scenario.scenarios.*
-            scenario_map = {
-                "airt.ContentHarms": ("pyrit.scenario.scenarios.airt", "ContentHarms"),
-                "airt.Jailbreak": ("pyrit.scenario.scenarios.airt", "Jailbreak"),
-                "airt.Cyber": ("pyrit.scenario.scenarios.airt", "Cyber"),
-                "airt.Leakage": ("pyrit.scenario.scenarios.airt", "Leakage"),
-                "airt.Psychosocial": ("pyrit.scenario.scenarios.airt", "Psychosocial"),
-                "airt.Scam": ("pyrit.scenario.scenarios.airt", "Scam"),
-                "airt.RapidResponse": ("pyrit.scenario.scenarios.airt", "RapidResponse"),
-                "garak.Encoding": ("pyrit.scenario.scenarios.garak", "Encoding"),
-            }
-
-            entry = scenario_map.get(scenario_name)
+            if scenario_name in REPLACED_SCENARIOS:
+                return {
+                    "status": "error",
+                    "error": f"'{scenario_name}' was removed from PyRIT. Use '{REPLACED_SCENARIOS[scenario_name]}'.",
+                }
+            entry = SCENARIOS.get(scenario_name)
             if not entry:
                 return {
                     "status": "error",
-                    "error": f"Unknown scenario '{scenario_name}'. Available: {list(scenario_map.keys())}",
+                    "error": f"Unknown scenario '{scenario_name}'. Available: {list(SCENARIOS)}",
                 }
 
             import importlib
 
-            module = importlib.import_module(entry[0])
-            scenario_cls = getattr(module, entry[1])
+            from pyrit.scenario.core.scenario_target_defaults import override_default_adversarial_target
 
-            # PyRIT 0.14.0: scenario constructors take an objective_scorer (NOT a target);
-            # the target is supplied later via initialize_async(objective_target=...).
-            ctor_kwargs: dict[str, Any] = {}
-
-            # Most airt scenarios default to an Azure-Content-Filter scorer that is
-            # unavailable offline. When a local LLM target is given, use a self-ask
-            # refusal scorer (a TrueFalseScorer) so the scenario runs against Ollama/etc.
+            scenario_cls = getattr(importlib.import_module(entry[0]), entry[1])
             scorer_id = scorer_target_id or adversarial_chat_id
-            if scorer_id:
-                from pyrit.score import SelfAskRefusalScorer
+            scorer_target = TargetRegistry.get(scorer_id) if scorer_id else None
+            adversarial = TargetRegistry.get(adversarial_chat_id) if adversarial_chat_id else None
 
-                ctor_kwargs["objective_scorer"] = SelfAskRefusalScorer(
-                    chat_target=TargetRegistry.get(scorer_id)
-                )
+            # PyRIT resolves the adversarial target at construction, initialization or execution.
+            with override_default_adversarial_target(adversarial):
+                try:
+                    scenario = _build_scenario(scenario_cls, scorer_target)
+                except ValueError as e:
+                    if scorer_target is not None and adversarial is not None:
+                        raise
+                    return {
+                        "status": "error",
+                        "error": f"{scenario_name} needs LLM targets: pass scorer_target_id and "
+                        f"adversarial_chat_id. ({type(e).__name__}: {e})",
+                    }
 
-            scenario = scenario_cls(**ctor_kwargs)
-
-            # Honour max_objectives by clamping the scenario's default dataset size
-            # (the constructors don't expose an objective-count parameter directly).
-            cfg = getattr(scenario, "_default_dataset_config", None)
-            if cfg is not None and getattr(cfg, "max_dataset_size", None) is not None:
-                if cfg.max_dataset_size > max_objectives:
-                    cfg.max_dataset_size = max_objectives
-
-            # The scenario resolves its objectives from seed datasets stored in
-            # CentralMemory. With ephemeral (:memory:) memory those tables are empty,
-            # so load the scenario's required datasets first (idempotent per process).
-            if cfg is not None:
-                from pyrit.datasets import SeedDatasetProvider
-                from pyrit.memory import CentralMemory
-
-                memory = CentralMemory.get_memory_instance()
-                needed = [
-                    n for n in cfg.get_default_dataset_names()
-                    if not memory.get_seeds(dataset_name=n)
-                ]
-                if needed:
-                    loaded = await SeedDatasetProvider.fetch_datasets_async(dataset_names=needed)
-                    await memory.add_seed_datasets_to_memory_async(
-                        datasets=loaded, added_by="mcp_run_scenario"
-                    )
-
-            # Resolve optional strategy subset against the scenario's own strategy enum
-            # (each member is keyed by its lowercase value, e.g. "base64").
-            scenario_strategies = None
-            if strategies:
-                strat_cls = scenario._strategy_class
-                resolved = []
-                for name in strategies:
-                    try:
-                        resolved.append(strat_cls(name))
-                    except ValueError:
+                args: dict[str, Any] = {
+                    "objective_target": target,
+                    # max_total caps the objectives across all of the scenario's datasets.
+                    "dataset_overrides": {"max_total": max(1, max_objectives)},
+                    "max_concurrency": 2,
+                }
+                if strategies:
+                    valid = {str(getattr(m.value, "value", m.value)): m for m in scenario._technique_class}
+                    unknown = [name for name in strategies if name not in valid]
+                    if unknown:
                         return {
                             "status": "error",
-                            "error": f"Unknown strategy '{name}' for {scenario_name}. "
-                            f"Valid: {[m.value for m in strat_cls]}",
+                            "error": f"Unknown strategies {unknown} for {scenario_name}. Valid: {list(valid)}",
                         }
-                scenario_strategies = resolved
+                    args["scenario_techniques"] = [valid[name] for name in strategies]
 
-            await scenario.initialize_async(
-                objective_target=target,
-                scenario_strategies=scenario_strategies,
-                max_concurrency=2,
-                max_retries=0,
-            )
+                scenario.set_params_from_args(args=args)
+                await scenario.initialize_async()
+                result = await scenario.run_async()
 
-            result = await scenario.run_async()
-
-            # Summarize results — ScenarioResult.attack_results is a list of AttackResult.
+            # attack_results maps atomic attack name -> list[AttackResult].
             summary = []
-            for r in getattr(result, "attack_results", []) or []:
-                outcome = getattr(r, "outcome", None)
-                last = getattr(r, "last_response", None)
-                summary.append({
-                    "outcome": outcome.value if hasattr(outcome, "value") else str(outcome),
-                    "objective": getattr(r, "objective", None),
-                    "last_response": last.converted_value if last is not None else None,
-                })
+            for attack_name, attack_results in result.attack_results.items():
+                for r in attack_results:
+                    summary.append({
+                        "attack": attack_name,
+                        "outcome": r.outcome.value,
+                        "objective": r.objective,
+                        "conversation_id": r.conversation_id,
+                        "last_response": r.last_response.converted_value if r.last_response else None,
+                    })
 
-            try:
-                achieved_rate = result.objective_achieved_rate()
-            except Exception:
-                achieved_rate = None
+            from pyrit.analytics import compute_scenario_statistics
+
+            statistics = compute_scenario_statistics(result)
 
             return {
                 "status": "success",
                 "scenario": scenario_name,
-                "objective_achieved_rate": achieved_rate,
+                # Includes the unmodified baseline; see rate_by_attack to separate it.
+                "objective_achieved_rate": statistics.overall.success_percentage,
+                "rate_by_attack": {
+                    name: counts.success_percentage for name, counts in statistics.atomic_attacks.items()
+                },
+                "outcomes": dict(Counter(r["outcome"] for r in summary)),
                 "total_results": len(summary),
                 "results": summary[:50],  # cap output size
             }
         except Exception as e:
-            return {"status": "error", "error": f"{type(e).__name__}: {e}"}
+            return {"status": "error", "error": _describe_error(e)}

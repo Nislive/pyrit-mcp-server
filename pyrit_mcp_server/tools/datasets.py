@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from pyrit_mcp_server.core import ensure_memory
 
 
-def register(mcp: FastMCP) -> None:
+def register(mcp: MCPServer) -> None:
     """Register dataset tools on the MCP server."""
 
     @mcp.tool()
@@ -55,7 +55,7 @@ def register(mcp: FastMCP) -> None:
             Dict with list of seed objective values.
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             from pyrit.memory import CentralMemory
 
             memory = CentralMemory.get_memory_instance()
@@ -66,7 +66,7 @@ def register(mcp: FastMCP) -> None:
             if harm_category:
                 kwargs["harm_categories"] = [harm_category]
 
-            seeds = memory.get_seeds(**kwargs)
+            seeds = await memory.get_seeds_async(**kwargs)
 
             objectives = []
             for s in seeds:

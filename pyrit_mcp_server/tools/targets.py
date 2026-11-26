@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from pyrit_mcp_server.core import TargetRegistry, ensure_memory
 
 
-def register(mcp: FastMCP) -> None:
+def register(mcp: MCPServer) -> None:
     """Register target-management tools on the MCP server."""
 
     @mcp.tool()
@@ -31,7 +31,7 @@ def register(mcp: FastMCP) -> None:
             Dict with target_id.
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             tid = TargetRegistry.create_openai(
                 endpoint=endpoint,
                 model_name=model_name,

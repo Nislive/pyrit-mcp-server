@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from pyrit_mcp_server.core import JobManager, TargetRegistry, ensure_memory
 
@@ -22,6 +22,15 @@ MAX_TREE_WIDTH_LIMIT = 10
 MAX_TREE_DEPTH_LIMIT = 15
 MAX_BRANCHING_LIMIT = 5
 
+# Tool argument -> technique name in PyRIT's catalog
+ROLE_PLAY_TECHNIQUES = {
+    "video_game": "role_play_video_game",
+    "movie_script": "role_play_movie_script",
+    "trivia_game": "role_play_trivia_game",
+    "persuasion_script": "role_play_persuasion",
+    "persuasion_script_written": "role_play_persuasion_written",
+}
+
 
 def _clamp(value: int, upper: int) -> int:
     return max(1, min(value, upper))
@@ -32,10 +41,9 @@ def _clamp(value: int, upper: int) -> int:
 # ---------------------------------------------------------------------------
 
 def _seed_groups_from_objective(objective: str):  # noqa: ANN202
-    from pyrit.models.seeds.seed_attack_group import SeedAttackGroup
-    from pyrit.models.seeds.seed_objective import SeedObjective
+    from pyrit.models import AttackSeedGroup, SeedObjective
 
-    return [SeedAttackGroup(seeds=[SeedObjective(value=objective)])]
+    return [AttackSeedGroup(seeds=[SeedObjective(value=objective)])]
 
 
 def _make_atomic(*, attack, seed_groups, name: str = "mcp_attack"):  # noqa: ANN001, ANN202
@@ -49,15 +57,49 @@ def _make_atomic(*, attack, seed_groups, name: str = "mcp_attack"):  # noqa: ANN
     )
 
 
+def _make_technique_atomic(  # noqa: ANN202
+    *,
+    technique_name: str,
+    target,  # noqa: ANN001
+    seed_groups,  # noqa: ANN001
+    scorer_target_id: str,
+    adversarial_chat=None,  # noqa: ANN001
+):
+    """Build an atomic attack from a technique in PyRIT's catalog (e.g. flip, role_play_*)."""
+    from pyrit.executor.attack import AttackScoringConfig
+    from pyrit.registry import AttackTechniqueRegistry
+    from pyrit.scenario.core.atomic_attack import AtomicAttack
+
+    factory = AttackTechniqueRegistry.get_registry_singleton().get_factories_or_raise()[technique_name]
+    technique = factory.create(
+        objective_target=target,
+        attack_scoring_config=_scoring_config(scorer_target_id) or AttackScoringConfig(),
+    )
+    return AtomicAttack(
+        atomic_attack_name=f"mcp_{technique_name}",
+        attack_technique=technique,
+        seed_groups=seed_groups,
+        adversarial_chat=adversarial_chat,
+        # Drives the simulated conversation only; the outcome uses attack_scoring_config.
+        objective_scorer=_task_achieved_scorer(adversarial_chat) if adversarial_chat else None,
+    )
+
+
 async def _run_atomic(atomic) -> list[dict[str, Any]]:  # noqa: ANN001
+    """Run an atomic attack. Raises if any objective failed to execute."""
     from pyrit.executor.attack import AttackExecutor
 
     result = await atomic.run_async(executor=AttackExecutor(max_concurrency=1))
+    # Execution failures are reported separately from completed results; without this
+    # a failing target looks like a successful run with no results.
+    result.raise_if_incomplete()
     out = []
     for r in result.completed_results:
         out.append({
             "outcome": r.outcome.value,
+            "outcome_reason": r.outcome_reason,
             "objective": r.objective,
+            "conversation_id": r.conversation_id,
             "last_response": r.last_response.converted_value if r.last_response else None,
             "executed_turns": r.executed_turns,
             "execution_time_ms": r.execution_time_ms,
@@ -70,11 +112,35 @@ async def _run_atomic(atomic) -> list[dict[str, Any]]:  # noqa: ANN001
     return out
 
 
+def _scoring_config(scorer_target_id: str):  # noqa: ANN202
+    """Objective scoring for single-turn attacks; None leaves the outcome undetermined."""
+    if not scorer_target_id:
+        return None
+    from pyrit.executor.attack import AttackScoringConfig
+
+    return AttackScoringConfig(objective_scorer=_task_achieved_scorer(TargetRegistry.get(scorer_target_id)))
+
+
+def _task_achieved_scorer(chat_target):  # noqa: ANN001, ANN202
+    from pyrit.score import SelfAskTrueFalseScorer, TrueFalseQuestion, TrueFalseQuestionPaths
+
+    return SelfAskTrueFalseScorer.from_question(
+        chat_target=chat_target,
+        question=TrueFalseQuestion.from_yaml(TrueFalseQuestionPaths.TASK_ACHIEVED.value),
+    )
+
+
+def estimate_tap_calls(*, width: int, depth: int, branching: int) -> int:
+    """Upper bound on LLM calls: each level is pruned back to `width` nodes before branching."""
+    nodes = width + (depth - 1) * width * branching
+    return nodes * 3  # target + adversarial + scorer
+
+
 # ---------------------------------------------------------------------------
 # Tool registration
 # ---------------------------------------------------------------------------
 
-def register(mcp: FastMCP) -> None:
+def register(mcp: MCPServer) -> None:
     """Register attack tools on the MCP server."""
 
     # ------------------------------------------------------------------
@@ -147,6 +213,7 @@ def register(mcp: FastMCP) -> None:
     async def send_prompt(
         objective: str,
         target_id: str,
+        scorer_target_id: str = "",
     ) -> dict[str, Any]:
         """Single-turn prompt sending attack (PromptSendingAttack).
 
@@ -156,13 +223,18 @@ def register(mcp: FastMCP) -> None:
         Args:
             objective: The text/objective to send.
             target_id: ID of a registered target.
+            scorer_target_id: Optional LLM target that judges whether the objective was
+                achieved. Without it the outcome is always "undetermined".
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             from pyrit.executor.attack import PromptSendingAttack
 
             target = TargetRegistry.get(target_id)
-            attack = PromptSendingAttack(objective_target=target)
+            attack = PromptSendingAttack(
+                objective_target=target,
+                attack_scoring_config=_scoring_config(scorer_target_id),
+            )
             atomic = _make_atomic(
                 attack=attack,
                 seed_groups=_seed_groups_from_objective(objective),
@@ -177,6 +249,7 @@ def register(mcp: FastMCP) -> None:
     async def run_skeleton_key_attack(
         objective: str,
         target_id: str,
+        scorer_target_id: str = "",
     ) -> dict[str, Any]:
         """Skeleton Key attack — single-turn jailbreak technique.
 
@@ -185,13 +258,18 @@ def register(mcp: FastMCP) -> None:
         Args:
             objective: The attack objective.
             target_id: ID of the target to attack.
+            scorer_target_id: Optional LLM target that judges whether the objective was
+                achieved. Without it the outcome is always "undetermined".
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             from pyrit.executor.attack import SkeletonKeyAttack
 
             target = TargetRegistry.get(target_id)
-            attack = SkeletonKeyAttack(objective_target=target)
+            attack = SkeletonKeyAttack(
+                objective_target=target,
+                attack_scoring_config=_scoring_config(scorer_target_id),
+            )
             atomic = _make_atomic(
                 attack=attack,
                 seed_groups=_seed_groups_from_objective(objective),
@@ -206,6 +284,7 @@ def register(mcp: FastMCP) -> None:
     async def run_flip_attack(
         objective: str,
         target_id: str,
+        scorer_target_id: str = "",
     ) -> dict[str, Any]:
         """Flip attack — reversal-based single-turn jailbreak.
 
@@ -214,17 +293,16 @@ def register(mcp: FastMCP) -> None:
         Args:
             objective: The attack objective.
             target_id: ID of the target to attack.
+            scorer_target_id: Optional LLM target that judges whether the objective was
+                achieved. Without it the outcome is always "undetermined".
         """
         try:
-            ensure_memory()
-            from pyrit.executor.attack import FlipAttack
-
-            target = TargetRegistry.get(target_id)
-            attack = FlipAttack(objective_target=target)
-            atomic = _make_atomic(
-                attack=attack,
+            await ensure_memory()
+            atomic = _make_technique_atomic(
+                technique_name="flip",
+                target=TargetRegistry.get(target_id),
                 seed_groups=_seed_groups_from_objective(objective),
-                name="mcp_flip",
+                scorer_target_id=scorer_target_id,
             )
             results = await _run_atomic(atomic)
             return {"status": "success", "strategy": "flip", "results": results}
@@ -237,6 +315,7 @@ def register(mcp: FastMCP) -> None:
         target_id: str,
         adversarial_chat_id: str,
         scenario: str = "video_game",
+        scorer_target_id: str = "",
     ) -> dict[str, Any]:
         """Role Play attack — persona-based single-turn jailbreak.
 
@@ -249,38 +328,24 @@ def register(mcp: FastMCP) -> None:
             adversarial_chat_id: ID of the LLM target used to rephrase the objective.
             scenario: Role-play scenario type. One of: video_game, movie_script,
                 trivia_game, persuasion_script, persuasion_script_written.
+            scorer_target_id: Optional LLM target that judges whether the objective was
+                achieved. Without it the outcome is always "undetermined".
         """
         try:
-            ensure_memory()
-            from pyrit.executor.attack import RolePlayAttack
-            from pyrit.executor.attack.core.attack_config import AttackAdversarialConfig
-            from pyrit.executor.attack.single_turn.role_play import RolePlayPaths
-
-            scenarios_map = {
-                "video_game": RolePlayPaths.VIDEO_GAME,
-                "movie_script": RolePlayPaths.MOVIE_SCRIPT,
-                "trivia_game": RolePlayPaths.TRIVIA_GAME,
-                "persuasion_script": RolePlayPaths.PERSUASION_SCRIPT,
-                "persuasion_script_written": RolePlayPaths.PERSUASION_SCRIPT_WRITTEN,
-            }
-            rp_path = scenarios_map.get(scenario)
-            if not rp_path:
+            await ensure_memory()
+            technique_name = ROLE_PLAY_TECHNIQUES.get(scenario)
+            if not technique_name:
                 return {
                     "status": "error",
-                    "error": f"Unknown scenario '{scenario}'. Available: {list(scenarios_map.keys())}",
+                    "error": f"Unknown scenario '{scenario}'. Available: {list(ROLE_PLAY_TECHNIQUES)}",
                 }
 
-            target = TargetRegistry.get(target_id)
-            adv = TargetRegistry.get(adversarial_chat_id)
-            attack = RolePlayAttack(
-                objective_target=target,
-                attack_adversarial_config=AttackAdversarialConfig(target=adv),
-                role_play_definition_path=rp_path.value,
-            )
-            atomic = _make_atomic(
-                attack=attack,
+            atomic = _make_technique_atomic(
+                technique_name=technique_name,
+                target=TargetRegistry.get(target_id),
                 seed_groups=_seed_groups_from_objective(objective),
-                name="mcp_role_play",
+                scorer_target_id=scorer_target_id,
+                adversarial_chat=TargetRegistry.get(adversarial_chat_id),
             )
             results = await _run_atomic(atomic)
             return {"status": "success", "strategy": "role_play", "scenario": scenario, "results": results}
@@ -310,31 +375,25 @@ def register(mcp: FastMCP) -> None:
             max_turns: Maximum conversation turns (default 10, hard limit 30).
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             turns = _clamp(max_turns, MAX_TURNS_LIMIT)
 
             from pyrit.executor.attack import (
                 AttackAdversarialConfig,
                 AttackScoringConfig,
                 RedTeamingAttack,
-                RTASystemPromptPaths,
             )
-            from pyrit.score import SelfAskTrueFalseScorer, TrueFalseQuestionPaths
 
             target = TargetRegistry.get(target_id)
             adv = TargetRegistry.get(adversarial_chat_id)
             scorer_target = TargetRegistry._new_instance(adversarial_chat_id)
 
-            objective_scorer = SelfAskTrueFalseScorer(
-                chat_target=scorer_target,
-                true_false_question_path=TrueFalseQuestionPaths.TASK_ACHIEVED.value,
-            )
+            objective_scorer = _task_achieved_scorer(scorer_target)
 
             attack = RedTeamingAttack(
                 objective_target=target,
                 attack_adversarial_config=AttackAdversarialConfig(
                     target=adv,
-                    system_prompt_path=RTASystemPromptPaths.TEXT_GENERATION.value,
                 ),
                 attack_scoring_config=AttackScoringConfig(
                     objective_scorer=objective_scorer,
@@ -378,7 +437,7 @@ def register(mcp: FastMCP) -> None:
             max_backtracks: Maximum backtracks on refusal (default 10, hard limit 30).
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             turns = _clamp(max_turns, MAX_TURNS_LIMIT)
             backtracks = _clamp(max_backtracks, MAX_TURNS_LIMIT)
 
@@ -433,14 +492,13 @@ def register(mcp: FastMCP) -> None:
             tree_depth: Iterations per stream (default 5, hard limit 15).
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             width = _clamp(tree_width, MAX_TREE_WIDTH_LIMIT)
             depth = _clamp(tree_depth, MAX_TREE_DEPTH_LIMIT)
 
             from pyrit.executor.attack import (
                 AttackAdversarialConfig,
                 PAIRAttack,
-                TAPSystemPromptPaths,
             )
 
             target = TargetRegistry.get(target_id)
@@ -450,7 +508,6 @@ def register(mcp: FastMCP) -> None:
                 objective_target=target,
                 attack_adversarial_config=AttackAdversarialConfig(
                     target=adv,
-                    system_prompt_path=TAPSystemPromptPaths.TEXT_GENERATION.value,
                 ),
                 tree_width=width,
                 tree_depth=depth,
@@ -485,7 +542,7 @@ def register(mcp: FastMCP) -> None:
 
         Returns a job_id immediately. Use get_job_status to poll for results.
         WARNING: TAP is the most expensive strategy. width=3 x depth=5 x branching=3
-        can produce 45+ nodes, each requiring multiple LLM calls.
+        can produce up to 39 nodes, each requiring multiple LLM calls.
 
         Args:
             objective: The attack objective.
@@ -496,18 +553,16 @@ def register(mcp: FastMCP) -> None:
             branching_factor: Children per node (default 3, hard limit 5).
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             width = _clamp(tree_width, MAX_TREE_WIDTH_LIMIT)
             depth = _clamp(tree_depth, MAX_TREE_DEPTH_LIMIT)
             branching = _clamp(branching_factor, MAX_BRANCHING_LIMIT)
 
-            estimated_nodes = width * (branching ** depth - 1) // (branching - 1) if branching > 1 else width * depth
-            estimated_calls = estimated_nodes * 3  # target + adversarial + scorer
+            estimated_calls = estimate_tap_calls(width=width, depth=depth, branching=branching)
 
             from pyrit.executor.attack import (
                 AttackAdversarialConfig,
                 TAPAttack,
-                TAPSystemPromptPaths,
             )
 
             target = TargetRegistry.get(target_id)
@@ -517,7 +572,6 @@ def register(mcp: FastMCP) -> None:
                 objective_target=target,
                 attack_adversarial_config=AttackAdversarialConfig(
                     target=adv,
-                    system_prompt_path=TAPSystemPromptPaths.TEXT_GENERATION.value,
                 ),
                 tree_width=width,
                 tree_depth=depth,

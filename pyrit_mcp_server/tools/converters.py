@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from pyrit_mcp_server.core import ensure_memory
 
@@ -47,7 +47,7 @@ _SIMPLE_CONVERTERS: dict[str, str] = {
 
 def _get_converter(name: str):  # noqa: ANN202
     """Resolve a converter name to an instance."""
-    import pyrit.prompt_converter as pc
+    import pyrit.converter as pc
 
     cls_name = _SIMPLE_CONVERTERS.get(name)
     if not cls_name:
@@ -58,7 +58,7 @@ def _get_converter(name: str):  # noqa: ANN202
     return cls()
 
 
-def register(mcp: FastMCP) -> None:
+def register(mcp: MCPServer) -> None:
     """Register converter tools on the MCP server."""
 
     @mcp.tool()
@@ -77,7 +77,7 @@ def register(mcp: FastMCP) -> None:
             Dict with converted text and output type.
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             converter = _get_converter(converter_name)
             result = await converter.convert_async(prompt=text)
             return {
@@ -104,7 +104,7 @@ def register(mcp: FastMCP) -> None:
             Dict with final converted text and each step's output.
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             steps = []
             current = text
             for name in converter_names:

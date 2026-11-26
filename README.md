@@ -1,7 +1,7 @@
 # PyRIT MCP Server
 
 A modular [MCP (Model Context Protocol)](https://modelcontextprotocol.io) server that wraps
-[Microsoft PyRIT](https://github.com/Azure/PyRIT) `0.14.0` and exposes **31 composable tools**
+[Microsoft PyRIT](https://github.com/microsoft/PyRIT) `1.2.1` and exposes **31 composable tools**
 for **authorized** AI red-teaming — attack execution, scoring, prompt conversion, and result
 inspection.
 
@@ -28,10 +28,10 @@ Any MCP agent / host  ──►  PyRIT MCP Server (this project)  ──►  tar
 
 ```
 pyrit_mcp_server/
-├── main.py            # FastMCP instance + registers all tool modules
+├── main.py            # MCPServer instance + registers all tool modules
 ├── __main__.py        # python -m pyrit_mcp_server
 ├── core/
-│   ├── memory.py      # CentralMemory singleton (idempotent, in-memory SQLite)
+│   ├── memory.py      # One-time PyRIT init: in-memory SQLite + core attack techniques
 │   ├── targets.py     # TargetRegistry — create/get/remove OpenAI-compatible targets
 │   └── jobs.py        # JobManager — background execution via asyncio.Task
 └── tools/
@@ -54,6 +54,9 @@ pyrit_mcp_server/
   `tap` also returns an estimated LLM-call count.
 - **Two-stage hybrid scoring.** `score_hybrid` first runs a fast static check, then verifies with
   an LLM only if it triggers — reducing false positives.
+- **Honest measurement.** A target or scorer failure is returned as an error (with its underlying
+  cause), never as a successful run with no results. Scenario summaries report the success rate per
+  attack, so the unmodified `baseline` can be told apart from the technique under test.
 - **Ephemeral memory by design.** PyRIT's own store is in-memory SQLite (`:memory:`); persistence
   is expected to live in the host platform, not here.
 
@@ -73,8 +76,11 @@ pyrit_mcp_server/
 |------|-------------|
 | `send_prompt` | Send a prompt directly (PromptSendingAttack) |
 | `run_skeleton_key_attack` | Skeleton Key jailbreak |
-| `run_flip_attack` | Flip-based jailbreak |
+| `run_flip_attack` | Flip-based jailbreak (PyRIT `flip` technique) |
 | `run_role_play_attack` | Role-play jailbreak (needs an adversarial LLM + scenario) |
+
+All four take an optional `scorer_target_id`. With it, an LLM judges whether the objective was
+achieved (`success` / `failure`); without it the outcome is `undetermined`.
 
 ### Attacks — multi-turn, background job (4)
 | Tool | Description |
@@ -112,8 +118,14 @@ pyrit_mcp_server/
 ### Scenarios (2)
 | Tool | Description |
 |------|-------------|
-| `list_scenarios` | List PyRIT built-in scenarios (AIRT, Garak, Foundry) |
-| `run_scenario` | Run a built-in scenario (supports `max_objectives`) |
+| `list_scenarios` | List the 7 supported scenarios (6 AIRT, Garak Encoding) |
+| `run_scenario` | Run a scenario: `max_objectives` caps objectives, `strategies` picks techniques |
+
+`run_scenario` returns `objective_achieved_rate` (all attacks, baseline included),
+`rate_by_attack` and an `outcomes` count. Pass `scorer_target_id` and `adversarial_chat_id`;
+without them PyRIT falls back to `OPENAI_CHAT_*` environment variables. `airt.Psychosocial`
+needs `max_objectives >= 2` (one per sub-harm). `airt.ContentHarms` was removed in PyRIT 1.0;
+use `airt.RapidResponse`.
 
 ### Datasets (2)
 | Tool | Description |
@@ -133,7 +145,7 @@ pyrit_mcp_server/
 ## Requirements
 
 - Python **3.11+**
-- `pyrit==0.14.0`, `mcp>=1.27` (installed automatically)
+- `pyrit==1.2.1`, `mcp>=2.2,<3` (installed automatically)
 - An OpenAI-compatible endpoint for the LLM targets — e.g. the OpenAI API or a local
   [Ollama](https://ollama.com) server (`http://127.0.0.1:11434/v1`).
 
@@ -142,10 +154,11 @@ pyrit_mcp_server/
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -e .
+pip install -e ".[dev]"
 
 # configure secrets
 cp .env.example .env   # then edit .env and add your API key(s)
+set -a; source .env; set +a   # the server reads the environment, not the .env file
 ```
 
 ## Running
@@ -200,16 +213,25 @@ read from the environment (`OPENAI_API_KEY`) — never hardcode them.
 
 ---
 
+## Tests
+
+```bash
+python -m pytest              # whole suite (~75 s), no model or network key needed
+python -m pytest tests/test_scenarios.py -k Jailbreak    # a subset
+```
+
+The tests run real PyRIT code against a local fake OpenAI-compatible server
+([`tests/fake_llm.py`](tests/fake_llm.py)) that plays victim, judge and attacker roles.
+
 ## Known limitations
 
 - **Concurrent multi-turn contention** — launching all four multi-turn attacks at once can leave
   jobs stuck in `running`. Run them sequentially.
 - **Private-attribute coupling** — a couple of code paths reach into PyRIT internals
-  (`OpenAIChatTarget._endpoint/_api_key`, a scenario's `_default_dataset_config`). These may break
+  (`OpenAIChatTarget._endpoint/_api_key`, a scenario's `_technique_class`). These may break
   on a future PyRIT upgrade.
 - **No job cleanup** — completed jobs/tasks are retained for the process lifetime (in-memory only).
-- **`run_scenario` `max_objectives`** is honored by clamping the scenario's default dataset size;
-  scenarios that don't expose that config silently ignore the limit.
+- **`run_scenario` runs inline.** A large scenario can outlast an MCP client's request timeout.
 
 ---
 

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from pyrit_mcp_server.core import ensure_memory
 
 
-def register(mcp: FastMCP) -> None:
+def register(mcp: MCPServer) -> None:
     """Register memory/history tools on the MCP server."""
 
     @mcp.tool()
@@ -29,7 +29,7 @@ def register(mcp: FastMCP) -> None:
             Dict with list of attack result summaries.
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             from pyrit.memory import CentralMemory
 
             memory = CentralMemory.get_memory_instance()
@@ -40,7 +40,7 @@ def register(mcp: FastMCP) -> None:
             if objective:
                 kwargs["objective"] = objective
 
-            results = memory.get_attack_results(**kwargs)
+            results = await memory.get_attack_results_async(**kwargs)
 
             out = []
             for r in results:
@@ -78,11 +78,11 @@ def register(mcp: FastMCP) -> None:
             Dict with ordered list of messages (role, content, sequence).
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             from pyrit.memory import CentralMemory
 
             memory = CentralMemory.get_memory_instance()
-            messages = memory.get_conversation(conversation_id=conversation_id)
+            messages = await memory.get_conversation_messages_async(conversation_id=conversation_id)
 
             out = []
             for msg in messages:
@@ -114,7 +114,7 @@ def register(mcp: FastMCP) -> None:
             Dict with full attack result data suitable for JSON export.
         """
         try:
-            ensure_memory()
+            await ensure_memory()
             from pyrit.memory import CentralMemory
 
             memory = CentralMemory.get_memory_instance()
@@ -123,7 +123,7 @@ def register(mcp: FastMCP) -> None:
             if outcome:
                 kwargs["outcome"] = outcome
 
-            results = memory.get_attack_results(**kwargs)
+            results = await memory.get_attack_results_async(**kwargs)
 
             out = []
             for r in results:

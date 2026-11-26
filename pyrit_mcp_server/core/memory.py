@@ -1,18 +1,31 @@
-"""CentralMemory singleton initialization for PyRIT."""
+"""One-time PyRIT initialization for this process."""
 
 from __future__ import annotations
 
+import asyncio
+
 _initialized = False
+_lock = asyncio.Lock()
 
 
-def ensure_memory() -> None:
-    """Initialize PyRIT CentralMemory with in-memory SQLite (idempotent)."""
+async def ensure_memory() -> None:
+    """Initialize PyRIT with in-memory SQLite and the core attack techniques (idempotent)."""
     global _initialized
     if _initialized:
         return
+    async with _lock:
+        if _initialized:
+            return
 
-    from pyrit.memory import CentralMemory, SQLiteMemory
+        from pyrit.setup import IN_MEMORY, initialize_pyrit_async
+        from pyrit.setup.initializers.techniques import TechniqueInitializer
 
-    mem = SQLiteMemory(db_path=":memory:", silent=True)
-    CentralMemory.set_memory_instance(mem)
-    _initialized = True
+        # silent=True: PyRIT would otherwise print to stdout, which carries the MCP protocol.
+        # env_files=[]: credentials come from create_target or the process environment only.
+        await initialize_pyrit_async(
+            IN_MEMORY,
+            initializers=[TechniqueInitializer()],
+            env_files=[],
+            silent=True,
+        )
+        _initialized = True

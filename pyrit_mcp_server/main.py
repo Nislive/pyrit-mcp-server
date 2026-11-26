@@ -1,7 +1,7 @@
 """
 PyRIT Red Teaming MCP Server — entry point.
 
-A modular FastMCP server exposing Microsoft PyRIT (0.14.0) as ~30 MCP tools
+A modular MCP server exposing Microsoft PyRIT (1.2.1) as 31 MCP tools
 for authorized AI security testing.
 
 Usage:
@@ -10,11 +10,11 @@ Usage:
 
 from __future__ import annotations
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
-mcp = FastMCP("PyRIT Red Teaming Server")
+mcp = MCPServer("PyRIT Red Teaming Server")
 
-# Register all tool modules on the single FastMCP instance
+# Register all tool modules on the single MCPServer instance
 from pyrit_mcp_server.tools import (
     attacks,
     converters,
